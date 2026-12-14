@@ -65,6 +65,8 @@ Auslesen mit `ACMYSQL_*` PHP-Funktionen (kompatibel mit den `AC_*` Befehlen).
 ![Module-Store](imgs/config_db.png)
 - Die zu loggenden Variablen müssen über den Button 'hinzufügen' eingetragen werden.  
 ![Module-Store](imgs/config_var.png)
+- Die Liste zeigt alle Variablen mit ihren Datensätzen. Gelb markierte Variablen existieren in Symcon nicht mehr, in der Datenbank sind aber noch Daten vorhanden. Hellrot markierte Variablen existieren nicht mehr und haben auch keine Daten.  
+![Variablenliste](imgs/config_list.png)
 
 ## 6. PHP-Funktionsreferenz  
 
