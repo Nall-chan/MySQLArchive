@@ -7,6 +7,9 @@ namespace MySqlArchive;
 /** MySQL Fehlernummer: Tabelle existiert nicht */
 const TableNotFoundError = 1146;
 
+/** MySQL Fehlernummern des Servers bei beendeter Verbindung (Server fährt herunter, Verbindung getrennt) */
+const ConnectionLostErrors = [1053, 1927];
+
 use mysqli_result;
 
 eval('namespace MySqlArchive {?>' . file_get_contents(__DIR__ . '/../libs/helper/BufferHelper.php') . '}');
@@ -21,7 +24,7 @@ eval('namespace MySqlArchive {?>' . file_get_contents(__DIR__ . '/../libs/helper
  * @author        Michael Tröger <nall4chan@gmail.com>
  * @copyright     2026 Michael Tröger
  * @license       Custom Non-Commercial Share-Alike License (see LICENSE)
- * @version       3.51
+ * @version       3.52
  */
 trait Database
 {
@@ -34,9 +37,13 @@ trait Database
     /**
      * Login
      *
+     * Bewusst keine persistente Verbindung ('p:'): Symcon gibt die PHP-Umgebung unbenutzter Threads wieder frei,
+     * persistente Verbindungen können dabei auf dem Server offen bleiben, bis dieser keine weiteren mehr annimmt.
+     *
+     * @param  int $ReadTimeout Maximale Wartezeit auf eine Antwort in Sekunden, 0 = Standard von PHP
      * @return bool
      */
-    protected function Login(): bool
+    protected function Login(int $ReadTimeout = 0): bool
     {
         /** @var array $_IPS */
         if ($this->ReadPropertyString('Host') == '') {
@@ -46,7 +53,11 @@ trait Database
             $this->SendDebug('Connect [' . $_IPS['THREAD'] . ']', 'Start ' . sprintf('%.3f', ((microtime(true) - $this->Runtime) * 1000)) . ' ms', 0);
             $this->DB = mysqli_init();
             $this->DB->options(MYSQLI_OPT_CONNECT_TIMEOUT, 2);
-            $this->DB->real_connect('p:' . $this->ReadPropertyString('Host'), $this->ReadPropertyString('Username'), $this->ReadPropertyString('Password'));
+            if ($ReadTimeout > 0) {
+                $this->DB->options(MYSQLI_OPT_READ_TIMEOUT, $ReadTimeout);
+            }
+            // Warnung unterdrücken, der Aufrufer meldet connect_error.
+            @$this->DB->real_connect($this->ReadPropertyString('Host'), $this->ReadPropertyString('Username'), $this->ReadPropertyString('Password'));
             if ($this->DB->connect_errno == 0) {
                 $this->isConnected = true;
                 $this->SendDebug('Login [' . $_IPS['THREAD'] . ']', sprintf('%.3f', ((microtime(true) - $this->Runtime) * 1000)) . ' ms', 0);
@@ -103,9 +114,41 @@ trait Database
     protected function Logout(): bool
     {
         if ($this->isConnected) {
+            $this->isConnected = false;
             return $this->DB->close();
         }
         return false;
+    }
+
+    /**
+     * IsConnectionLost
+     *
+     * @return bool True wenn die letzte Abfrage an der Verbindung und nicht an der Abfrage selbst gescheitert ist.
+     */
+    protected function IsConnectionLost(): bool
+    {
+        $Error = $this->GetLastErrorNumber();
+        return (($Error >= 2000) && ($Error < 3000)) || in_array($Error, \MySqlArchive\ConnectionLostErrors, true);
+    }
+
+    /**
+     * GetLastError
+     *
+     * @return string Fehlertext der letzten Abfrage
+     */
+    protected function GetLastError(): string
+    {
+        return $this->DB->error;
+    }
+
+    /**
+     * GetLastErrorNumber
+     *
+     * @return int Fehlernummer der letzten Abfrage, 0 = kein Fehler
+     */
+    protected function GetLastErrorNumber(): int
+    {
+        return $this->DB->errno;
     }
 
     /**
@@ -398,7 +441,7 @@ trait Database
             $result = $this->DB->query($query);
             if ($result === false) {
                 // Fehlende Tabelle (1146) meldet der Aufrufer nicht, er legt sie an und wiederholt.
-                if ($this->DB->errno !== \MySqlArchive\TableNotFoundError) {
+                if (($this->GetLastErrorNumber() !== \MySqlArchive\TableNotFoundError) && !$this->IsConnectionLost()) {
                     echo $this->DB->error;
                 }
                 return false;
@@ -410,7 +453,9 @@ trait Database
                     $query = 'UPDATE var' . $Variable . ' SET timestamp=from_unixtime(' . $Timestamp . ') WHERE id=' . $ids[0]['id'];
                     $result = $this->DB->query($query);
                     if ($result === false) {
-                        echo $this->DB->error;
+                        if (!$this->IsConnectionLost()) {
+                            echo $this->DB->error;
+                        }
                         return false;
                     }
                     return true;
@@ -420,7 +465,7 @@ trait Database
         $query = 'INSERT INTO var' . $Variable . ' (value,timestamp) VALUES(' . $NewValue . ',from_unixtime(' . $Timestamp . '));';
         $result = $this->DB->query($query);
         if ($result === false) {
-            if ($this->DB->errno !== \MySqlArchive\TableNotFoundError) {
+            if (($this->GetLastErrorNumber() !== \MySqlArchive\TableNotFoundError) && !$this->IsConnectionLost()) {
                 echo $this->DB->error;
             }
             return false;

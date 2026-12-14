@@ -19,6 +19,7 @@ Zusätzliches Archiv für MySQL Datenbanken.
 - [5. Einrichten der Instanz in Symcon](#5-einrichten-der-instanz-in-symcon)
 - [6. PHP-Funktionsreferenz](#6-php-funktionsreferenz)
 - [7. Konfiguration](#7-konfiguration)
+  - [Verhalten bei Störungen](#verhalten-bei-störungen)
 - [8. Anhang](#8-anhang)
   - [1. GUID der Module](#1-guid-der-module)
   - [2. Changelog](#2-changelog)
@@ -47,7 +48,6 @@ Auslesen mit `ACMYSQL_*` PHP-Funktionen (kompatibel mit den `AC_*` Befehlen).
 ## 3. Software-Installation
 
 Über den `Module-Store` in Symcon das Modul `MySQL Archiv` hinzufügen.  
-**Bei kommerzieller Nutzung (z.B. als Errichter oder Integrator) wenden Sie sich bitte an den Autor.**  
 ![Module-Store](imgs/install.png)
 
 ## 4. Vorbereitungen
@@ -88,6 +88,14 @@ Nicht unterstützte Funktionen, welche immer 0 oder true zurückliefern:
 | Benutzername | Username    | integer |              | Benutzername MySQL                |
 | Passwort     | Password    | string  |              | Passwort MySQL                    |
 
+### Verhalten bei Störungen
+
+Ist die Datenbank nicht erreichbar, werden die Werte im Arbeitsspeicher zwischengespeichert. Alle 30 Sekunden wird versucht, die Verbindung wieder herzustellen; jeder Fehlversuch wird in den Meldungen protokolliert. Danach werden alle Werte mit ihrem ursprünglichen Zeitstempel geschrieben.  
+
+Der Zwischenspeicher reicht für mindestens 30 Minuten bei bis zu 2000 Datensätzen in dieser Zeit (Zahlenwerte und kurze Texte). Er ist auf maximal 1 MB je Instanz begrenzt. Ist er voll, werden die ältesten Werte verworfen und die Anzahl wird als Fehler gemeldet.  
+
+Bei einem Neustart von Symcon oder dem Neuladen des Moduls gehen zwischengespeicherte Werte verloren.  
+
 ## 8. Anhang
 
 ### 1. GUID der Module
@@ -97,6 +105,12 @@ Nicht unterstützte Funktionen, welche immer 0 oder true zurückliefern:
 | Archive Control MySQL | Device | ACMYSQL | {FDCB334A-AFFF-4785-9596-D380252CEE4E} |
 
 ### 2. Changelog
+
+**Version 3.52:**  
+
+- Persistente Datenbankverbindungen entfernt. Diese konnten sich ansammeln, bis der Server mit `Too many connections` keine weiteren Verbindungen mehr angenommen hat.  
+- Je Instanz wird zum Loggen nur noch eine Verbindung gleichzeitig benutzt, auch bei vielen Änderungen.  
+- Werte gehen nicht mehr verloren, wenn die Datenbank nicht erreichbar ist. Sie werden zwischengespeichert und später geschrieben (siehe [Verhalten bei Störungen](#verhalten-bei-störungen)).  
 
 **Version 3.51:**  
 
@@ -171,7 +185,7 @@ Nicht unterstützte Funktionen, welche immer 0 oder true zurückliefern:
 
 ## 9. Spenden  
   
-  Die Library ist für die nicht kommerzielle Nutzung kostenlos, Schenkungen als Unterstützung für den Autor werden hier akzeptiert:  
+  Schenkungen als Unterstützung für den Autor werden hier akzeptiert:  
 
 [![PayPal.Me](https://img.shields.io/badge/PayPal-Me-lightblue.svg)](https://paypal.me/Nall4chan)  
 

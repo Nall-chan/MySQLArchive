@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../libs/MySQLArchiv.php';  // diverse Klassen
+require_once __DIR__ . '/../libs/ValueBacklog.php';  // Puffer für nicht geschriebene Werte
 eval('namespace MySqlArchive {?>' . file_get_contents(__DIR__ . '/../libs/helper/SemaphoreHelper.php') . '}');
 
 /**
@@ -13,12 +14,15 @@ eval('namespace MySqlArchive {?>' . file_get_contents(__DIR__ . '/../libs/helper
  * @copyright     2026 Michael Tröger
  * @license       Custom Non-Commercial Share-Alike License (see LICENSE)
  *
- * @version       3.51
+ * @version       3.52
  *
  * @example <b>Ohne</b>
  *
  * @property array $Vars
- * @property array $Buffer
+ * @property array $Buffer Eingangspuffer, noch nicht verarbeitete Werte
+ * @property int $BacklogCount Anzahl der Buffer 'Backlog<n>' mit nicht geschriebenen Werten
+ * @property int $RetryTime Zeitstempel des nächsten Verbindungsversuches, 0 = kein Verbindungsfehler
+ * @property int $WriterSince Zeitstempel, seit wann LogData in einem Thread läuft, 0 = läuft nicht
  * @property array $ConfigFormBuffer
  * @property \mysqli $DB
  * @property int $LoadSummaryData
@@ -35,6 +39,32 @@ class ArchiveControlMySQL extends IPSModuleStrict
         \MySqlArchive\VariableWatch {
             \MySqlArchive\Semaphore::lock as TraitLock;
         }
+
+    /** Sammelzeit in Millisekunden: so lange werden Änderungen gesammelt und dann über eine Verbindung geschrieben */
+    private const CollectTime = 500;
+
+    /** Wartezeit in Sekunden bis zum nächsten Verbindungsversuch */
+    private const RetryInterval = 30;
+
+    /** Maximale Laufzeit in Sekunden, danach wird das Schreiben in einem neuen Durchlauf fortgesetzt */
+    private const MaxWriteTime = 5;
+
+    /** Maximale Wartezeit in Sekunden auf eine Antwort der Datenbank beim Schreiben */
+    private const WriteTimeout = 15;
+
+    /** Nach dieser Zeit in Sekunden gilt ein Durchlauf von LogData als abgebrochen */
+    private const WriterTimeout = 60;
+
+    /** Anzahl der Werte je Transaktion */
+    private const ChunkSize = 200;
+
+    /** Während einer Störung wird der Eingangspuffer ab dieser Anzahl bzw. Größe in Byte in den Rückstand verschoben */
+    private const BufferMaxEntries = 500;
+    private const BufferMaxSize = 100000;
+
+    /** Maximale Größe in Byte, welche im Eingangspuffer abgelegt wird (Softlimit eines Instanz-Buffers: 256 kB) */
+    private const BufferLimit = 256000;
+
     private $Runtime;
 
     /**
@@ -67,7 +97,11 @@ class ArchiveControlMySQL extends IPSModuleStrict
         $this->RegisterAttributeString('Variables', json_encode([]));
         $this->RegisterTimer('LogData', 0, 'IPS_RequestAction($_IPS[\'TARGET\'], "LogData", "");');
         $this->Vars = [];
+        // Buffer, Rückstand und RetryTime nicht in ApplyChanges zurücksetzen, sonst gehen noch nicht geschriebene Werte verloren.
         $this->Buffer = [];
+        $this->BacklogCount = 0;
+        $this->RetryTime = 0;
+        $this->WriterSince = 0;
         $this->ConfigFormBuffer = [];
         $this->LoadSummaryData = 0;
     }
@@ -110,13 +144,26 @@ class ArchiveControlMySQL extends IPSModuleStrict
             case VM_UPDATE:
                 $this->lock('Buffer');
                 $Buffer = $this->Buffer;
+                $OldSize = strlen(serialize($Buffer));
                 $Buffer[] = [$SenderID, $Data[0], $Data[1], $Data[3]];
+                $Size = strlen(serialize($Buffer));
+                if ($Size > self::BufferLimit) {
+                    $this->unlock('Buffer');
+                    $this->LogMessage(sprintf($this->Translate('Buffer is full, %d values were discarded.'), 1), KL_ERROR);
+                    break;
+                }
                 $this->Buffer = $Buffer;
                 $this->unlock('Buffer');
                 $this->SendDebug('FetchData [' . $_IPS['THREAD'] . ']', 'Done', 0);
-                if (count($Buffer) == 1) {
+                if ($this->RetryTime == 0) {
+                    $Start = (count($Buffer) == 1);
+                } else {
+                    // Störung: nur beim Überschreiten der Grenzen in den Rückstand verschieben, sonst bis zum nächsten Versuch warten.
+                    $Start = (count($Buffer) == self::BufferMaxEntries) || (($OldSize < self::BufferMaxSize) && ($Size >= self::BufferMaxSize));
+                }
+                if ($Start) {
                     $this->SendDebug('Timer [' . $_IPS['THREAD'] . ']', 'Start', 0);
-                    $this->SetTimerInterval('LogData', 5);
+                    $this->SetTimerInterval('LogData', self::CollectTime);
                 }
                 break;
             case VM_DELETE:
@@ -195,6 +242,11 @@ class ArchiveControlMySQL extends IPSModuleStrict
         }*/
         $this->SetStatus(IS_ACTIVE);
         $this->Logout();
+        if ($this->RetryTime != 0) {
+            // Datenbank ist wieder erreichbar, Rückstand sofort schreiben.
+            $this->RetryTime = 0;
+            $this->SetTimerInterval('LogData', self::CollectTime);
+        }
     }
 
     /**
@@ -1010,6 +1062,9 @@ class ArchiveControlMySQL extends IPSModuleStrict
     /**
      * LogData
      *
+     * Wird durch den Timer gestartet und schreibt die gepufferten Werte. Je Instanz schreibt nur ein Thread, damit
+     * auch bei vielen Änderungen nur eine Verbindung zur Datenbank benutzt wird.
+     *
      * @return void
      */
     private function LogData(): void
@@ -1017,42 +1072,221 @@ class ArchiveControlMySQL extends IPSModuleStrict
         /** @var array $_IPS */
         $this->SendDebug('Timer [' . $_IPS['THREAD'] . ']', 'Stop', 0);
         $this->SetTimerInterval('LogData', 0);
+        if ($this->ReadPropertyString('Host') == '') {
+            $this->TakeBuffer();
+            return;
+        }
+        if (!$this->EnterWriter()) {
+            $this->SetTimerInterval('LogData', 100);
+            return;
+        }
+        $Next = 0;
+        try {
+            $Next = $this->WriteBuffers();
+        } finally {
+            $this->Logout();
+            $this->WriterSince = 0;
+        }
+        if ($Next > 0) {
+            $this->SetTimerInterval('LogData', $Next);
+        }
+    }
+
+    /**
+     * WriteBuffers
+     *
+     * Schreibt zuerst den Rückstand und danach den Eingangspuffer in die Datenbank.
+     *
+     * @return int Millisekunden bis zum nächsten Durchlauf, 0 = alles geschrieben
+     */
+    private function WriteBuffers(): int
+    {
+        /** @var array $_IPS */
+        $Backlog = $this->LoadBacklog();
+        if (($this->RetryTime != 0) || !$Backlog->IsEmpty()) {
+            $this->AppendBacklog($Backlog, $this->TakeBuffer());
+        }
+        $Wait = $this->RetryTime - time();
+        if ($Wait > 0) {
+            return $Wait * 1000;
+        }
+        if (!$this->Login(self::WriteTimeout)) {
+            return $this->RetryLater($Backlog, (string) $this->DB->connect_error);
+        }
+        if (!$this->SelectDB()) {
+            return $this->RetryLater($Backlog, $this->GetLastError());
+        }
+        $this->RetryTime = 0;
+        $Deadline = microtime(true) + self::MaxWriteTime;
+        while (true) {
+            $FromBacklog = !$Backlog->IsEmpty();
+            $Entries = $FromBacklog ? $Backlog->First() : $this->TakeBuffer();
+            if (!$FromBacklog && ($Entries === [])) {
+                return 0;
+            }
+            $this->SendDebug('LogData [' . $_IPS['THREAD'] . ']', count($Entries) . ' entries', 0);
+            $Runtime = microtime(true);
+            $Done = 0;
+            $Result = $this->WriteEntries($Entries, $Deadline, $Done);
+            $this->SendDebug('LogData [' . $_IPS['THREAD'] . ']', $Done . ' entries, ' . sprintf('%.3f', ((microtime(true) - $Runtime) * 1000)) . ' ms', 0);
+            $Error = $this->GetLastError();
+            $Rest = array_slice($Entries, $Done);
+            if ($FromBacklog) {
+                $Backlog->ReplaceFirst($Rest);
+                $this->SaveBacklog($Backlog);
+            } else {
+                $this->AppendBacklog($Backlog, $Rest);
+            }
+            if (!$Result) {
+                return $this->RetryLater($Backlog, $Error);
+            }
+            if (microtime(true) >= $Deadline) {
+                return 5;
+            }
+        }
+    }
+
+    /**
+     * WriteEntries
+     *
+     * @param  array $Entries
+     * @param  float $Deadline Zeitpunkt, ab dem keine weiteren Werte mehr geschrieben werden
+     * @param  int $Done Anzahl der verarbeiteten Werte
+     * @return bool False wenn die Verbindung verloren ging
+     */
+    private function WriteEntries(array $Entries, float $Deadline, int &$Done): bool
+    {
+        $Vars = $this->Vars;
+        foreach (array_chunk($Entries, self::ChunkSize) as $Chunk) {
+            if (microtime(true) >= $Deadline) {
+                return true;
+            }
+            $UseTransaction = count($Chunk) > 1;
+            if ($UseTransaction && !$this->DB->begin_transaction()) {
+                return false;
+            }
+            foreach ($Chunk as $Data) {
+                if (!array_key_exists($Data[0], $Vars)) {
+                    continue;
+                }
+                //Ignore Zeros aktiv?
+                if ($Vars[$Data[0]] && ($Data[1] <= 0)) {
+                    continue;
+                }
+                if (!$this->LogValue($Data[0], $Data[1], $Data[2], $Data[3]) && $this->IsConnectionLost()) {
+                    return false;
+                }
+            }
+            if ($UseTransaction && !$this->DB->commit()) {
+                return false;
+            }
+            $Done += count($Chunk);
+        }
+        return true;
+    }
+
+    /**
+     * RetryLater
+     *
+     * Meldet den Fehler und hebt alle Werte bis zum nächsten Versuch auf.
+     *
+     * @param  \MySqlArchive\ValueBacklog $Backlog
+     * @param  string $Error
+     * @return int Millisekunden bis zum nächsten Versuch
+     */
+    private function RetryLater(\MySqlArchive\ValueBacklog $Backlog, string $Error): int
+    {
+        $this->RetryTime = time() + self::RetryInterval;
+        $this->AppendBacklog($Backlog, $this->TakeBuffer());
+        echo $Error . PHP_EOL;
+        return self::RetryInterval * 1000;
+    }
+
+    /**
+     * TakeBuffer
+     *
+     * @return array Inhalt des Eingangspuffers, welcher dabei geleert wird
+     */
+    private function TakeBuffer(): array
+    {
         //Time critical start
         $this->lock('Buffer');
         $Buffer = $this->Buffer;
         $this->Buffer = [];
         $this->unlock('Buffer');
         //Time critical end
-        $this->SendDebug('LogData [' . $_IPS['THREAD'] . ']', count($Buffer) . ' entries', 0);
-        if (!$this->Login()) {
-            if ($this->DB) {
-                echo $this->DB->connect_error;
-            }
+        return $Buffer;
+    }
+
+    /**
+     * EnterWriter
+     *
+     * Ein Zeitstempel statt einer Semaphore, damit ein abgebrochener Thread das Logging nicht dauerhaft blockiert.
+     *
+     * @return bool False wenn bereits ein anderer Thread schreibt
+     */
+    private function EnterWriter(): bool
+    {
+        $this->lock('Writer');
+        $IsFree = ($this->WriterSince + self::WriterTimeout) < time();
+        if ($IsFree) {
+            $this->WriterSince = time();
+        }
+        $this->unlock('Writer');
+        return $IsFree;
+    }
+
+    /**
+     * LoadBacklog
+     *
+     * @return \MySqlArchive\ValueBacklog
+     */
+    private function LoadBacklog(): \MySqlArchive\ValueBacklog
+    {
+        $Blocks = [];
+        for ($Index = 0; $Index < $this->BacklogCount; $Index++) {
+            $Blocks[] = $this->{'Backlog' . $Index};
+        }
+        return new \MySqlArchive\ValueBacklog($Blocks);
+    }
+
+    /**
+     * SaveBacklog
+     *
+     * @param  \MySqlArchive\ValueBacklog $Backlog
+     * @return void
+     */
+    private function SaveBacklog(\MySqlArchive\ValueBacklog $Backlog): void
+    {
+        $Blocks = $Backlog->GetBlocks();
+        $OldCount = $this->BacklogCount;
+        foreach ($Blocks as $Index => $Block) {
+            $this->{'Backlog' . $Index} = $Block;
+        }
+        $this->BacklogCount = count($Blocks);
+        for ($Index = count($Blocks); $Index < $OldCount; $Index++) {
+            $this->{'Backlog' . $Index} = '';
+        }
+    }
+
+    /**
+     * AppendBacklog
+     *
+     * @param  \MySqlArchive\ValueBacklog $Backlog
+     * @param  array $Entries
+     * @return void
+     */
+    private function AppendBacklog(\MySqlArchive\ValueBacklog $Backlog, array $Entries): void
+    {
+        if ($Entries === []) {
             return;
         }
-        if (!$this->SelectDB()) {
-            echo $this->DB->error;
-            return;
+        $Discarded = $Backlog->Append($Entries);
+        $this->SaveBacklog($Backlog);
+        $this->SendDebug('Backlog', count($Entries) . ' entries added, ' . count($Backlog->GetBlocks()) . ' blocks', 0);
+        if ($Discarded > 0) {
+            $this->LogMessage(sprintf($this->Translate('Buffer is full, %d values were discarded.'), $Discarded), KL_ERROR);
         }
-        $Vars = $this->Vars;
-        foreach ($Buffer as $Data) {
-            if (!array_key_exists($Data[0], $Vars)) {
-                continue;
-            }
-            if ($Vars[$Data[0]]) {
-                //Ignore Zeros aktiv?
-                if ($Data[1] <= 0) {
-                    continue;
-                }
-            }
-            $Runtime = microtime(true);
-            $this->LogValue($Data[0], $Data[1], $Data[2], $Data[3]);
-            $this->SendDebug('LogData [' . $_IPS['THREAD'] . ']', sprintf('%.3f', ((microtime(true) - $Runtime) * 1000))
-                    . ' ms ('
-                    . sprintf('%.3f', ((microtime(true) - $this->Runtime) * 1000)) . ' ms)', 0);
-        }
-        $this->Logout();
-        return;
     }
 
     /**
@@ -1091,7 +1325,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
                 $result = $this->WriteValue($Variable, "'" . $this->DB->real_escape_string($NewValue) . "'", $HasChanged, $Timestamp);
                 break;
         }
-        if (!$result && ($this->DB->errno === \MySqlArchive\TableNotFoundError)) {
+        if (!$result && ($this->GetLastErrorNumber() === \MySqlArchive\TableNotFoundError)) {
             // Tabelle fehlt (z.B. nach Wechsel der Datenbank): anlegen und Wert erneut schreiben.
             $this->SendDebug('CreateTable', $Variable, 0);
             if ($this->CreateTable($Variable, $VarTyp)) {

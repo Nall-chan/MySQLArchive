@@ -36,6 +36,7 @@
             "Delete all data": "Alle Daten löschen",
             "Logging disabled and all entries successfully deleted.": "Logging deaktiviert und alle Einträge erfolgreich gelöscht.",
             "no data": "keine Daten",
+            "Buffer is full, %d values were discarded.": "Puffer ist voll, %d Werte wurden verworfen.",
             "error on read data": "Fehler beim lesen der Daten",
             "Database connected.": "Datenbank verbunden.",
             "No connection.": "Keine Verbindung.",
@@ -60,7 +61,7 @@
             "Invalid Aggregationstage": "Ungültige Aggregationsstufe",
             "Done": "Erledigt",
             "Create Highcharts Script": "Erzeuge Highcharts Script",
-            "This module is free for non-commercial use,\r\nDonations in support of the author are accepted here:": "Dieses Modul ist für die nicht kommerzielle Nutzung kostenlos,\r\nSchenkungen als Unterstützung für den Autor werden hier akzeptiert:"
+            "Donations in support of the author are accepted here:": "Schenkungen als Unterstützung für den Autor werden hier akzeptiert:"
         }
     }
 }
