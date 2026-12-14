@@ -1,6 +1,11 @@
 {
     "elements": [
         {
+            "name": "Open",
+            "type": "CheckBox",
+            "caption": "Connect to database and log values"
+        },
+        {
             "type": "ExpansionPanel",
             "name": "ConnectionPanel",
             "caption": "Connection",
@@ -148,6 +153,10 @@
             ],
             "form": [],
             "values": []
+        },
+        {
+            "type": "Label",
+            "caption": "Yellow: The variable no longer exists, but there is still data in the database. Red: The variable no longer exists and there is no data."
         },
         {
             "type": "Button",

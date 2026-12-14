@@ -2,6 +2,8 @@
     "translations": {
         "de": {
             "Connection": "Verbindung",
+            "Connect to database and log values": "Mit Datenbank verbinden und Werte loggen",
+            "Connection is disabled.": "Verbindung ist deaktiviert.",
             "Attention": "Achtung",
             "If the host or the database is changed, the existing data is no longer accessible.": "Wird der Host oder die Datenbank geändert, ist der Zugriff auf die bisherigen Daten nicht mehr möglich.",
             "Logging for all configured variables is continued in the new database.": "Das Logging aller konfigurierten Variablen erfolgt danach in der neuen Datenbank.",
@@ -35,7 +37,10 @@
             "Variable successfully changed.": "Variable erfolgreich geändert.",
             "Delete all data": "Alle Daten löschen",
             "Logging disabled and all entries successfully deleted.": "Logging deaktiviert und alle Einträge erfolgreich gelöscht.",
+            "loading": "wird geladen",
+            "error, not connected": "Fehler, nicht verbunden",
             "no data": "keine Daten",
+            "Yellow: The variable no longer exists, but there is still data in the database. Red: The variable no longer exists and there is no data.": "Gelb: Die Variable existiert nicht mehr, in der Datenbank sind aber noch Daten vorhanden. Rot: Die Variable existiert nicht mehr und es gibt keine Daten.",
             "Buffer is full, %d values were discarded.": "Puffer ist voll, %d Werte wurden verworfen.",
             "error on read data": "Fehler beim lesen der Daten",
             "Database connected.": "Datenbank verbunden.",

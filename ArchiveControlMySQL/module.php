@@ -22,6 +22,8 @@ eval('namespace MySqlArchive {?>' . file_get_contents(__DIR__ . '/../libs/helper
  * @property array $Buffer Eingangspuffer, noch nicht verarbeitete Werte
  * @property int $BacklogCount Anzahl der Buffer 'Backlog<n>' mit nicht geschriebenen Werten
  * @property int $RetryTime Zeitstempel des nächsten Verbindungsversuches, 0 = kein Verbindungsfehler
+ * @property string $LastHost Host der letzten Konfiguration, um einen Wechsel zu erkennen
+ * @property int $Generation Wird bei jedem Verwerfen der Puffer erhöht, damit ein laufender Schreibvorgang sie nicht wiederherstellt
  * @property int $WriterSince Zeitstempel, seit wann LogData in einem Thread läuft, 0 = läuft nicht
  * @property array $ConfigFormBuffer
  * @property \mysqli $DB
@@ -65,7 +67,14 @@ class ArchiveControlMySQL extends IPSModuleStrict
     /** Maximale Größe in Byte, welche im Eingangspuffer abgelegt wird (Softlimit eines Instanz-Buffers: 256 kB) */
     private const BufferLimit = 256000;
 
+    /** Farben der Liste für Variablen, welche in Symcon nicht mehr existieren: Daten in der Datenbank vorhanden bzw. keine Daten */
+    private const ColorDataOnly = '#FFFFC0';
+    private const ColorNoData = '#FFC0C0';
+
     private $Runtime;
+
+    /** @var int $StartGeneration Stand von Generation beim Laden des Rückstands */
+    private int $StartGeneration = 0;
 
     /**
      * __construct
@@ -90,6 +99,8 @@ class ArchiveControlMySQL extends IPSModuleStrict
     {
         parent::Create();
 
+        // Standard true, damit vorhandene Instanzen nach einem Update weiter loggen.
+        $this->RegisterPropertyBoolean('Open', true);
         $this->RegisterPropertyString('Host', '');
         $this->RegisterPropertyString('Username', '');
         $this->RegisterPropertyString('Password', '');
@@ -97,11 +108,14 @@ class ArchiveControlMySQL extends IPSModuleStrict
         $this->RegisterAttributeString('Variables', json_encode([]));
         $this->RegisterTimer('LogData', 0, 'IPS_RequestAction($_IPS[\'TARGET\'], "LogData", "");');
         $this->Vars = [];
-        // Buffer, Rückstand und RetryTime nicht in ApplyChanges zurücksetzen, sonst gehen noch nicht geschriebene Werte verloren.
+        // Buffer, Rückstand und RetryTime werden in ApplyChanges nur bei neuem Host oder deaktivierter Verbindung
+        // zurückgesetzt (ClearBuffers), sonst gehen noch nicht geschriebene Werte verloren.
         $this->Buffer = [];
         $this->BacklogCount = 0;
         $this->RetryTime = 0;
         $this->WriterSince = 0;
+        $this->LastHost = '';
+        $this->Generation = 0;
         $this->ConfigFormBuffer = [];
         $this->LoadSummaryData = 0;
     }
@@ -142,6 +156,9 @@ class ArchiveControlMySQL extends IPSModuleStrict
         //Time critical start
         switch ($Message) {
             case VM_UPDATE:
+                if (!$this->IsOpen()) {
+                    break;
+                }
                 $this->lock('Buffer');
                 $Buffer = $this->Buffer;
                 $OldSize = strlen(serialize($Buffer));
@@ -185,6 +202,11 @@ class ArchiveControlMySQL extends IPSModuleStrict
     public function ApplyChanges(): void
     {
         parent::ApplyChanges();
+        $Host = $this->ReadPropertyString('Host');
+        if (!$this->IsOpen() || (($this->LastHost != '') && ($this->LastHost != $Host))) {
+            $this->ClearBuffers();
+        }
+        $this->LastHost = $Host;
         $ConfigVars = $this->ReadAttributeArray('Variables');
         $Vars = $this->Vars;
         foreach (array_keys($Vars) as $VarId) {
@@ -210,7 +232,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
             $Vars[$VarId] = $Item['IgnoreZeros'] ?? false;
         }
         $this->Vars = $Vars;
-        if ($this->ReadPropertyString('Host') == '') {
+        if (!$this->IsOpen()) {
             $this->SetStatus(IS_INACTIVE);
             return;
         }
@@ -242,7 +264,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
         }*/
         $this->SetStatus(IS_ACTIVE);
         $this->Logout();
-        if ($this->RetryTime != 0) {
+        if (($this->RetryTime != 0) || ($this->BacklogCount > 0)) {
             // Datenbank ist wieder erreichbar, Rückstand sofort schreiben.
             $this->RetryTime = 0;
             $this->SetTimerInterval('LogData', self::CollectTime);
@@ -305,41 +327,16 @@ class ArchiveControlMySQL extends IPSModuleStrict
         foreach ($ConfigVars as &$Var) {
             $Var['Active'] ??= true;
             $Var['IgnoreZeros'] ??= false;
-            $AddItem = [
-                'VariableId'    => $Var['VariableId'],
-                'Active'        => $Var['Active'],
-                'IgnoreZeros'   => $Var['IgnoreZeros'],
-                'FirstTimestamp'=> $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-                'LastTimestamp' => $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-                'Count'         => $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-                'Size'          => $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-            ];
-            if (!IPS_VariableExists($Var['VariableId'])) {
-                $AddItem['rowColor'] = '#ff0000';
-            }
-            $Values[] = $AddItem;
+            $Values[] = $this->GetListRow($Var['VariableId'], $Var['Active'], $Var['IgnoreZeros'], $UseDB, in_array($Var['VariableId'], $TableVarsIds));
         }
         $InactiveVarsIds = array_diff($TableVarsIds, $ConfigVarsIds);
         foreach ($InactiveVarsIds as $VarId) {
-            $AddItem = [
-                'VariableId'    => $VarId,
-                'Active'        => false,
-                'IgnoreZeros'   => false,
-                'FirstTimestamp'=> $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-                'LastTimestamp' => $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-                'Count'         => $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-                'Size'          => $UseDB ? $this->Translate('loading') : $this->Translate('error, not connected'),
-            ];
-
-            if (!IPS_VariableExists($VarId)) {
-                $AddItem['rowColor'] = '#ff0000';
-            }
             $ConfigVars[] = [
                 'VariableId'    => $VarId,
                 'Active'        => false,
                 'IgnoreZeros'   => false,
             ];
-            $Values[] = $AddItem;
+            $Values[] = $this->GetListRow($VarId, false, false, $UseDB, true);
         }
         if (count($InactiveVarsIds)) {
             $ConfigVars = array_values($ConfigVars);
@@ -347,7 +344,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
         }
         $form['actions'][0]['form'] = $this->ListFormCode();
         $form['actions'][0]['values'] = $Values;
-        $form['actions'][1]['onClick'] = '$id=IPS_CreateScript(0);'
+        $form['actions'][2]['onClick'] = '$id=IPS_CreateScript(0);'
                 . 'IPS_SetParent($id, ' . $this->InstanceID . ');'
                 . 'IPS_SetName($id,"Highcharts.ips.php");'
                 . 'IPS_SetScriptContent($id, file_get_contents("' . __DIR__ . '/../docs/Highcharts.ips.php"));'
@@ -368,14 +365,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
      */
     public function AddLoggedValues(int $VariableID, array $Values): bool
     {
-        if (!$this->Login()) {
-            if ($this->DB) {
-                echo $this->DB->connect_error;
-            }
-            return false;
-        }
-        if (!$this->SelectDB()) {
-            echo $this->DB->error;
+        if (!$this->LoginAndSelectDB()) {
             return false;
         }
         foreach ($Values as $Item) {
@@ -496,7 +486,13 @@ class ArchiveControlMySQL extends IPSModuleStrict
                 unset($ConfigVars[$Index]);
                 $ConfigVars = array_values($ConfigVars);
                 $this->WriteAttributeArray('Variables', $ConfigVars);
-                return $this->ClearVariableData($VariableID);
+                if (!$this->LoginAndSelectDB()) {
+                    return false;
+                }
+                $HasTable = $this->TableExists($VariableID);
+                $this->Logout();
+                // Ohne Tabelle gibt es nichts mehr zu löschen, der Eintrag ist entfernt.
+                return $HasTable ? $this->ClearVariableData($VariableID) : true;
             }
         }
         return false;
@@ -904,6 +900,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
             foreach ($ConfigVars as $Index => &$Item) {
                 if ($Item['VariableId'] == $VariableID) {
                     $Item['Active'] = true;
+                    $Vars[$VariableID] = $Item['IgnoreZeros'] ?? false;
                     $New = false;
                 }
             }
@@ -919,8 +916,9 @@ class ArchiveControlMySQL extends IPSModuleStrict
                 $this->Logout();
                 $ConfigVars[] = ['VariableId' => $VariableID, 'Active'=>true, 'IgnoreZeros' => false];
                 $Vars[$VariableID] = false;
-                $this->Vars = $Vars;
             }
+            unset($Item);
+            $this->Vars = $Vars;
             $ConfigVars = array_values($ConfigVars);
             $this->WriteAttributeArray('Variables', $ConfigVars);
             $this->RegisterVariableWatch($VariableID);
@@ -955,6 +953,44 @@ class ArchiveControlMySQL extends IPSModuleStrict
         }
     }
 
+    /**
+     * GetListRow
+     *
+     * Zeile für die Liste der Variablen im Konfigurationsformular.
+     *
+     * @param  int $VariableID
+     * @param  bool $Active
+     * @param  bool $IgnoreZeros
+     * @param  bool $UseDB True wenn die Datenbank erreichbar ist
+     * @param  bool $HasTable True wenn eine Tabelle zu dieser Variable vorhanden ist
+     * @return array
+     */
+    private function GetListRow(int $VariableID, bool $Active, bool $IgnoreZeros, bool $UseDB, bool $HasTable): array
+    {
+        $Text = $this->Translate($UseDB ? ($HasTable ? 'loading' : 'no data') : 'error, not connected');
+        $Row = [
+            'VariableId'    => $VariableID,
+            'Active'        => $Active,
+            'IgnoreZeros'   => $IgnoreZeros,
+            'FirstTimestamp'=> $Text,
+            'LastTimestamp' => $Text,
+            'Count'         => $Text,
+            'Size'          => $Text,
+        ];
+        if (!IPS_VariableExists($VariableID)) {
+            // Ohne Verbindung ist nicht bekannt, ob noch Daten vorhanden sind.
+            $Row['rowColor'] = ($HasTable || !$UseDB) ? self::ColorDataOnly : self::ColorNoData;
+        }
+        return $Row;
+    }
+
+    /**
+     * UILoadSummaryData
+     *
+     * Lädt die Daten zu den Tabellen nach und aktualisiert damit die Liste im Konfigurationsformular.
+     *
+     * @return void
+     */
     private function UILoadSummaryData(): void
     {
         /** @var array $_IPS */
@@ -975,8 +1011,14 @@ class ArchiveControlMySQL extends IPSModuleStrict
             if ($this->LoadSummaryData != $_IPS['THREAD']) {
                 return;
             }
+            if (!$this->TableExists($ColumnData['VariableId'])) {
+                continue; // Noch keine Daten, steht bereits in der Liste
+            }
             $Result = $this->GetSummary($ColumnData['VariableId']);
             $this->SendDebug('GetSummary', $Result, 0);
+            if ($Result && ($Result['Count'] == 0) && !IPS_VariableExists($ColumnData['VariableId'])) {
+                $this->UpdateFormField('Variables', 'values.' . $Row . '.rowColor', self::ColorNoData);
+            }
             if (!$Result) {
                 $this->UpdateFormField('Variables', 'values.' . $Row . '.Count', $this->Translate('error on read data'));
                 $this->UpdateFormField('Variables', 'values.' . $Row . '.FirstTimestamp', $this->Translate('error on read data'));
@@ -1072,8 +1114,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
         /** @var array $_IPS */
         $this->SendDebug('Timer [' . $_IPS['THREAD'] . ']', 'Stop', 0);
         $this->SetTimerInterval('LogData', 0);
-        if ($this->ReadPropertyString('Host') == '') {
-            $this->TakeBuffer();
+        if (!$this->IsOpen()) {
             return;
         }
         if (!$this->EnterWriter()) {
@@ -1119,6 +1160,9 @@ class ArchiveControlMySQL extends IPSModuleStrict
         $this->RetryTime = 0;
         $Deadline = microtime(true) + self::MaxWriteTime;
         while (true) {
+            if ($this->IsOutdated()) {
+                return self::CollectTime;
+            }
             $FromBacklog = !$Backlog->IsEmpty();
             $Entries = $FromBacklog ? $Backlog->First() : $this->TakeBuffer();
             if (!$FromBacklog && ($Entries === [])) {
@@ -1196,6 +1240,9 @@ class ArchiveControlMySQL extends IPSModuleStrict
      */
     private function RetryLater(\MySqlArchive\ValueBacklog $Backlog, string $Error): int
     {
+        if ($this->IsOutdated()) {
+            return self::CollectTime;
+        }
         $this->RetryTime = time() + self::RetryInterval;
         $this->AppendBacklog($Backlog, $this->TakeBuffer());
         echo $Error . PHP_EOL;
@@ -1216,6 +1263,35 @@ class ArchiveControlMySQL extends IPSModuleStrict
         $this->unlock('Buffer');
         //Time critical end
         return $Buffer;
+    }
+
+    /**
+     * ClearBuffers
+     *
+     * Verwirft alle noch nicht geschriebenen Werte.
+     *
+     * @return void
+     */
+    private function ClearBuffers(): void
+    {
+        $this->Generation = $this->Generation + 1;
+        $this->TakeBuffer();
+        $Count = $this->BacklogCount;
+        $this->BacklogCount = 0;
+        for ($Index = 0; $Index < $Count; $Index++) {
+            $this->{'Backlog' . $Index} = '';
+        }
+        $this->RetryTime = 0;
+    }
+
+    /**
+     * IsOutdated
+     *
+     * @return bool True wenn die Puffer seit dem Laden des Rückstands verworfen wurden (neuer Host oder Verbindung deaktiviert)
+     */
+    private function IsOutdated(): bool
+    {
+        return $this->Generation != $this->StartGeneration;
     }
 
     /**
@@ -1243,6 +1319,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
      */
     private function LoadBacklog(): \MySqlArchive\ValueBacklog
     {
+        $this->StartGeneration = $this->Generation;
         $Blocks = [];
         for ($Index = 0; $Index < $this->BacklogCount; $Index++) {
             $Blocks[] = $this->{'Backlog' . $Index};
@@ -1258,6 +1335,9 @@ class ArchiveControlMySQL extends IPSModuleStrict
      */
     private function SaveBacklog(\MySqlArchive\ValueBacklog $Backlog): void
     {
+        if ($this->IsOutdated()) {
+            return;
+        }
         $Blocks = $Backlog->GetBlocks();
         $OldCount = $this->BacklogCount;
         foreach ($Blocks as $Index => $Block) {
@@ -1350,7 +1430,7 @@ class ArchiveControlMySQL extends IPSModuleStrict
             if ($this->DB) {
                 trigger_error($this->DB->connect_error, E_USER_NOTICE);
             } else {
-                trigger_error($this->Translate('No host for database'), E_USER_NOTICE);
+                trigger_error($this->Translate($this->ReadPropertyBoolean('Open') ? 'No host for database' : 'Connection is disabled.'), E_USER_NOTICE);
             }
             return false;
         }

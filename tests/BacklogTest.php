@@ -67,6 +67,7 @@ class BacklogTestModule extends ArchiveControlMySQL
 {
     public bool $Reachable = true;
     public int $Logins = 0;
+    public ?Closure $OnLogin = null;
     public ?BacklogFakeMysqli $Fake = null;
 
     public function ResetRetryTime(): void
@@ -84,6 +85,18 @@ class BacklogTestModule extends ArchiveControlMySQL
         $this->WriterSince = $Time;
     }
 
+    public function SetVariablesAttribute(array $Variables): void
+    {
+        $this->WriteAttributeString('Variables', json_encode($Variables));
+        $this->Vars = array_column($Variables, 'IgnoreZeros', 'VariableId');
+    }
+
+    public function CallListRow(int $VariableID, bool $UseDB, bool $HasTable): array
+    {
+        $Call = fn () => $this->GetListRow($VariableID, false, false, $UseDB, $HasTable);
+        return Closure::bind($Call, $this, ArchiveControlMySQL::class)();
+    }
+
     protected function Login(int $ReadTimeout = 0): bool
     {
         $this->Logins++;
@@ -95,6 +108,9 @@ class BacklogTestModule extends ArchiveControlMySQL
             $this->DB = $Fake;
         };
         Closure::bind($Set, $this, ArchiveControlMySQL::class)();
+        if ($this->OnLogin) {
+            ($this->OnLogin)();
+        }
         return $this->Reachable;
     }
 
@@ -256,6 +272,95 @@ class BacklogTest extends TestCase
         $Module->SetWriterSince(time() - 120);
         $this->LogData();
         $this->assertSame([1], $this->WrittenValues());
+    }
+
+    public function testReactivatedVariableIsLogged(): void
+    {
+        $Module = $this->Module();
+        $Module->SetVariablesAttribute([['VariableId' => $this->VariableID, 'Active' => true, 'IgnoreZeros' => true]]);
+        $Module->SetLoggingStatus($this->VariableID, false);
+        $this->assertFalse($Module->GetLoggingStatus($this->VariableID));
+        $Module->SetLoggingStatus($this->VariableID, true);
+        $this->assertSame([$this->VariableID => true], $Module->Vars, 'Option IgnoreZeros muss erhalten bleiben');
+    }
+
+    public function testDisabledConnectionDiscardsAndIgnoresValues(): void
+    {
+        $Module = $this->Module();
+        $this->Send(1, 2);
+        IPS_SetProperty($this->InstanceID, 'Open', false);
+        $Module->ApplyChanges();
+        $this->LogData();
+        $this->assertSame(IS_INACTIVE, IPS_GetInstance($this->InstanceID)['InstanceStatus']);
+        $this->Send(3, 4);
+        $this->assertSame(0, $Module->Logins);
+        $this->assertSame(['Retry' => 0, 'Blocks' => 0, 'Buffer' => 0, 'Writer' => 0], $Module->GetState());
+
+        IPS_SetProperty($this->InstanceID, 'Open', true);
+        $Module->ApplyChanges();
+        $Module->Vars = [$this->VariableID => false];
+        $this->Send(5, 5);
+        $this->LogData();
+        $this->assertSame([5], $this->WrittenValues());
+    }
+
+    public function testApplyChangesKeepsValuesUnlessHostChanges(): void
+    {
+        $Module = $this->Module();
+        $Module->Reachable = false;
+        $this->Send(1, 3);
+        $this->LogData();
+        $this->Send(4, 4);
+        $Module->Reachable = true;
+        IPS_SetProperty($this->InstanceID, 'Username', 'neu');
+        $Module->ApplyChanges();
+        $this->assertSame(1, $Module->GetState()['Blocks']);
+        $this->assertSame(1, $Module->GetState()['Buffer']);
+        $Module->Vars = [$this->VariableID => false];
+        $this->LogData();
+        $this->assertSame([1, 2, 3, 4], $this->WrittenValues());
+
+        $Module->Reachable = false;
+        $this->Send(5, 6);
+        $this->LogData();
+        $this->assertSame(1, $Module->GetState()['Blocks']);
+        IPS_SetProperty($this->InstanceID, 'Host', 'neuerhost');
+        ob_start();
+        $Module->ApplyChanges();
+        ob_end_clean();
+        $this->assertSame(['Retry' => 0, 'Blocks' => 0, 'Buffer' => 0, 'Writer' => 0], $Module->GetState());
+    }
+
+    public function testRunningWriterDoesNotRestoreDiscardedValues(): void
+    {
+        $Module = $this->Module();
+        $Module->Reachable = false;
+        $this->Send(1, 3);
+        // Während des Verbindungsversuches wird der Host geändert und danach ein neuer Wert empfangen.
+        $Module->OnLogin = function () use ($Module): void
+        {
+            $Module->OnLogin = null;
+            $Module->Reachable = true;
+            IPS_SetProperty($this->InstanceID, 'Host', 'neuerhost');
+            $Module->ApplyChanges();
+            $Module->Vars = [$this->VariableID => false];
+            $this->Send(4, 4);
+            $Module->Reachable = false;
+        };
+        $this->LogData();
+        $this->assertSame(0, $Module->GetState()['Blocks']);
+        $Module->Reachable = true;
+        $this->LogData();
+        $this->assertSame([4], $this->WrittenValues());
+    }
+
+    public function testListRowColors(): void
+    {
+        $Module = $this->Module();
+        $this->assertArrayNotHasKey('rowColor', $Module->CallListRow($this->VariableID, true, true));
+        $this->assertSame('#FFFFC0', $Module->CallListRow(59999, true, true)['rowColor']);
+        $this->assertSame('#FFC0C0', $Module->CallListRow(59999, true, false)['rowColor']);
+        $this->assertSame('#FFFFC0', $Module->CallListRow(59999, false, false)['rowColor'], 'Ohne Verbindung ist der Datenbestand unbekannt');
     }
 
     public function testNoPersistentConnection(): void

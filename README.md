@@ -83,6 +83,7 @@ Nicht unterstützte Funktionen, welche immer 0 oder true zurückliefern:
 
 | Name         | Eigenschaft | Typ     | Standardwert | Funktion                          |
 | :----------- | :---------- | :------ | :----------- | :-------------------------------- |
+| Mit Datenbank verbinden und Werte loggen | Open | boolean | true | Bei `false` ist die Instanz inaktiv, es werden keine Werte geloggt |
 | Host         | Host        | string  |              | Hostname / IP-Adresse             |
 | Datenbank    | Database    | string  | ips          | Name der Datenbank                |
 | Benutzername | Username    | integer |              | Benutzername MySQL                |
@@ -94,7 +95,11 @@ Ist die Datenbank nicht erreichbar, werden die Werte im Arbeitsspeicher zwischen
 
 Der Zwischenspeicher reicht für mindestens 30 Minuten bei bis zu 2000 Datensätzen in dieser Zeit (Zahlenwerte und kurze Texte). Er ist auf maximal 1 MB je Instanz begrenzt. Ist er voll, werden die ältesten Werte verworfen und die Anzahl wird als Fehler gemeldet.  
 
-Bei einem Neustart von Symcon oder dem Neuladen des Moduls gehen zwischengespeicherte Werte verloren.  
+Das Übernehmen der Konfiguration ändert nichts an den zwischengespeicherten Werten. Sie gehen nur in folgenden Fällen verloren:  
+
+- Der Host wird geändert.  
+- Die Verbindung wird deaktiviert. Solange sie deaktiviert ist, werden keine Werte geloggt oder zwischengespeichert.  
+- Symcon wird neu gestartet oder das Modul neu geladen.  
 
 ## 8. Anhang
 
@@ -111,6 +116,10 @@ Bei einem Neustart von Symcon oder dem Neuladen des Moduls gehen zwischengespeic
 - Persistente Datenbankverbindungen entfernt. Diese konnten sich ansammeln, bis der Server mit `Too many connections` keine weiteren Verbindungen mehr angenommen hat.  
 - Je Instanz wird zum Loggen nur noch eine Verbindung gleichzeitig benutzt, auch bei vielen Änderungen.  
 - Werte gehen nicht mehr verloren, wenn die Datenbank nicht erreichbar ist. Sie werden zwischengespeichert und später geschrieben (siehe [Verhalten bei Störungen](#verhalten-bei-störungen)).  
+- Neue Einstellung `Mit Datenbank verbinden und Werte loggen`, um die Instanz zu deaktivieren, ohne die Zugangsdaten zu löschen.  
+- Liste der Variablen: Nicht mehr vorhandene Variablen werden gelb angezeigt, wenn es noch Daten in der Datenbank gibt, und hellrot, wenn es keine Daten mehr gibt.  
+- Einträge ohne Daten in der Datenbank lassen sich aus der Liste löschen, ohne dass ein Fehler gemeldet wird.  
+- Wurde das Logging einer Variable deaktiviert und wieder aktiviert, wurden bis zum nächsten Übernehmen der Konfiguration oder Neustart keine Werte gespeichert.  
 
 **Version 3.51:**  
 

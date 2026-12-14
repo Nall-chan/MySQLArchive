@@ -90,6 +90,11 @@ class DatabaseTest extends TestCase
     {
         IPS\Kernel::reset();
         parent::setUp();
+        // $_IPS ist nur in Symcon ein Superglobal, die Warnungen dazu aus den Debug-Ausgaben ignorieren.
+        set_error_handler(static function (int $Level, string $Message): bool
+        {
+            return str_contains($Message, '$_IPS') || str_contains($Message, 'array offset on null');
+        }, E_WARNING);
         $this->InstanceID = IPS\ObjectManager::registerObject(OBJECTTYPE_INSTANCE);
         IPS\InstanceManager::createInstance($this->InstanceID, [
             'ModuleID'   => '{FDCB334A-AFFF-4785-9596-D380252CEE4E}',
@@ -99,6 +104,12 @@ class DatabaseTest extends TestCase
         ]);
         $this->DB = new FakeMysqli();
         $this->Module()->SetFakeDB($this->DB);
+    }
+
+    protected function tearDown(): void
+    {
+        restore_error_handler();
+        parent::tearDown();
     }
 
     /**

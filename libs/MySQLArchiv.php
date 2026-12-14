@@ -35,6 +35,16 @@ trait Database
     private bool $isConnected = false;
 
     /**
+     * IsOpen
+     *
+     * @return bool True wenn die Verbindung durch den Nutzer aktiviert und ein Host eingetragen ist.
+     */
+    protected function IsOpen(): bool
+    {
+        return $this->ReadPropertyBoolean('Open') && ($this->ReadPropertyString('Host') != '');
+    }
+
+    /**
      * Login
      *
      * Bewusst keine persistente Verbindung ('p:'): Symcon gibt die PHP-Umgebung unbenutzter Threads wieder frei,
@@ -46,7 +56,7 @@ trait Database
     protected function Login(int $ReadTimeout = 0): bool
     {
         /** @var array $_IPS */
-        if ($this->ReadPropertyString('Host') == '') {
+        if (!$this->IsOpen()) {
             return false;
         }
         if (!$this->isConnected) {
@@ -495,6 +505,7 @@ trait VariableWatch
 
     /**
      * Registriert eine Überwachung einer Variable.
+     * Wertänderungen werden nur bei aktivierter Verbindung empfangen.
      *
      * @param int $VarId IPS-ID der Variable.
      */
@@ -506,7 +517,9 @@ trait VariableWatch
         $this->SendDebug('RegisterVM', $VarId, 0);
         $this->RegisterReference($VarId);
         $this->RegisterMessage($VarId, VM_DELETE);
-        $this->RegisterMessage($VarId, VM_UPDATE);
+        if ($this->IsOpen()) {
+            $this->RegisterMessage($VarId, VM_UPDATE);
+        }
     }
 }
 
